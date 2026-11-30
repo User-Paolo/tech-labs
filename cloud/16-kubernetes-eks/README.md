@@ -610,6 +610,48 @@ There was one thing I half expected. These are the requests each of the 18 web p
 ```
 A Service picks a pod when a connection opens. The load's 96 connections now stay open, so they stay on whichever pods they reached first. The autoscaler went down to 13 pods at 21:40 and back up to 18 at 21:46, and my guess is the ones at the bottom are those 5 new pods, getting only my checks and the health checks. The load balancer picks a pod for every request, so only callers inside the cluster have this problem. It also fools the autoscaler, since it averages the CPU over every pod, busy or idle. The app could close each connection after a minute or so to make clients connect again and spread out. I left that for another time.
 
+### 21. Tearing it all down
+I took everything down on November 30, so the cluster ran 10 days instead of 7. The extra days were for step 20 and a teardown that slipped by a couple of days.
+
+The order mattered. The load balancer controller made the load balancer and its security groups, so Terraform doesn't know about them. If the cluster went first they'd be left behind, and the VPC can't be deleted while they're still in it. So I deleted the ingress first, while the controller was still running. `kubectl delete` waits for the controller to finish cleaning up, and the load balancer and its security groups were already gone when it returned. Then I uninstalled Grafana, the cluster autoscaler and the controller with Helm.
+
+`terraform destroy` removed 61 resources. The database took the longest at 8 and a half minutes, the normal node group took about 4 and the cluster about 3. The [detection](detection/) folder had 18 more, with the canary user, the Lambda and the decoy bucket. Then I checked for anything left:
+```
+eks clusters: 0
+instances: 0
+nat gateways: 0
+elastic ips: 0
+load balancers: 0
+unattached volumes: 0
+rds instances: 0
+rds snapshots: 0
+rds kept backups: 0
+lab16 buckets: 0
+lab16 cluster secrets and image registry        PendingDeletion 2026-12-07T10:14:45.421000+00:00
+/aws/containerinsights/lab16/performance        1283758907
+```
+The ECR repo and the database secret were gone too, and so was every IAM user, role and policy starting with `lab16`. The KMS key waits 7 days before AWS deletes it, and a key waiting for deletion isn't billed. The one real leftover was a Container Insights log group with 1.28 GB in it. The addon made it by itself, so Terraform never knew about it, and it had no expiry. I deleted it by hand.
+
+Cost Explorer for November 20 to 29, leaving out the credits:
+
+| Service | Cost |
+|---|---|
+| CloudWatch | $28.53 |
+| EKS | $22.47 |
+| EC2 Other | $13.91 |
+| RDS | $8.63 |
+| Load balancer | $4.57 |
+| VPC | $3.14 |
+| EC2 instances | $0.90 |
+| Everything else | $0.52 |
+| **Total** | **$82.68** |
+
+That's about $8.27 a day. My estimate in step 2 was about $85 for 7 days, and the 10 days came in under it, mostly because the Free plan covered the normal nodes. CloudWatch went the other way, almost 3 times my guess for monitoring and detection. My guess is most of EC2 Other is the NAT gateway, which bills by the hour and for every GB through it. November 30 only shows up a day later, so these numbers stop at the 29th.
+
+![The credits after the teardown](images/50-credits.png)
+
+The credits went from about $198 to $114.46. The $0.63 under used is October, the only month with a finished invoice so far.
+
 ## What Broke and How I Fixed It
 
 **The Free plan refused my node type.** It only launches Free Tier instance types, and `t4g.large` isn't one. Step 1 checked EKS and missed this. Both node groups use `t4g.small` now, the biggest Free Tier ARM type.
@@ -639,3 +681,5 @@ A Service picks a pod when a connection opens. The load's 96 connections now sta
 **The flow logs cost more than I thought.** HTTP/1.0 made every request of the load test its own connection, and the flow logs had 3.8 GB after 4 days. With version 7 the same load wrote about 20 times less.
 
 **Open connections stayed on the old pods.** With version 7 the pods the autoscaler added got almost none of the load from inside the cluster. Closing each connection after a while would spread it out again.
+
+**A log group outlived the destroy.** Container Insights made a log group that Terraform never tracked, with 1.28 GB in it and no expiry. I found it in the check after the destroy and deleted it by hand.
